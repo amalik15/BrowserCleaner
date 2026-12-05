@@ -1,0 +1,10 @@
+{
+  "name": "browser-cleaner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chrome extension that clears browsing data.",
+  "scripts": {
+    "test": "node tests/stress.test.mjs"
+  },
+  "license": "MIT"
+}

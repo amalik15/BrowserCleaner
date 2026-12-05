@@ -1,22 +1,43 @@
 {
-    "name": "Browser Cleaner",
-    "description": "Clear Browser Data",
-    "version": "0.9",
-    "manifest_version": 2,
-    "permissions": [
-        "browsingData"
-    ],
-    "browser_action": {
-      "default_popup": "BrowserCleaner.html",
-      "default_icon": "Cleaner.png"
-    }, 
-    "commands": {
-        "_execute_action": {
-          "suggested_key": {
-            "default": "Ctrl+Shift+F",
-            "mac": "MacCtrl+Shift+F"
-          },
-          "description": "Opens BrowserCleaner.html"
-        }
-      }
+  "manifest_version": 3,
+  "name": "Browser Cleaner",
+  "description": "Clear your browsing data from the toolbar.",
+  "version": "1.0",
+  "minimum_chrome_version": "110",
+  "permissions": [
+    "browsingData",
+    "storage",
+    "activeTab"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "Cleaner.png"
+  },
+  "action": {
+    "default_popup": "BrowserCleaner.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    },
+    "default_title": "Browser Cleaner"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+F",
+        "mac": "MacCtrl+Shift+F"
+      },
+      "description": "Open Browser Cleaner"
+    }
   }
+}

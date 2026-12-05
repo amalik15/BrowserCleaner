@@ -1,34 +1,167 @@
-const clearCallBack = () => {
-    document.getElementById('complete').innerHTML = 'Cleaned'
+// Popup. Settings, GROUPS, describeSettings etc. come from settings.js.
+const statusEl = document.getElementById('complete');
+const announceEl = document.getElementById('announce');
+const scopeEl = document.getElementById('scope');
+const cleanButton = document.getElementById('clearButton');
+const siteButton = document.getElementById('siteButton');
+const settingsButton = document.getElementById('settingsButton');
+const passwordsButton = document.getElementById('passwordsButton');
+
+// How long a "Click again to ..." prompt waits for the second click.
+const CONFIRM_MS = 4000;
+// A second click sooner than this is a double-click or a held key, not a confirmation.
+const MIN_CONFIRM_DELAY_MS = 500;
+
+const passwordsBlocked = chromeMajorVersion() >= PASSWORDS_BLOCKED_SINCE;
+
+let nothingSelected = false;
+let activeTab = null;
+let armedButton = null;
+let armedAt = 0;
+let armTimer = null;
+let focusBeforeBusy = null;
+const idleText = new Map();
+
+// Show the date too when the result is from an earlier day.
+const timeOf = (ms) => {
+    const when = new Date(ms);
+    const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return when.toDateString() === new Date().toDateString()
+        ? time
+        : `${when.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+};
+
+function disarm() {
+    clearTimeout(armTimer);
+    if (armedButton) armedButton.textContent = idleText.get(armedButton);
+    armedButton = null;
+    announceEl.textContent = '';
 }
 
-const clear = async () => {
-    try {
-        await chrome.browsingData.remove(
-            {
-                "since": 0
-            },
-            {
-                "appcache": true,
-                "cache": true,
-                "cacheStorage": true,
-                "cookies": true,
-                "downloads": true,
-                "fileSystems": true,
-                "formData": true,
-                "history": true,
-                "indexedDB": true,
-                "localStorage": true,
-                "passwords": true,
-                "pluginData": true,
-                "serviceWorkers": true,
-                "webSQL": true
-            }, clearCallBack);
-        ;
+// First click only arms the button: cleaning can't be undone.
+const confirmThen = (button, armedText, action) => async (event) => {
+    if (armedButton !== button) {
+        disarm();
+        armedButton = button;
+        armedAt = Date.now();
+        idleText.set(button, button.textContent);
+        button.textContent = armedText();
+        // Screen readers don't reliably announce a focused button's new label.
+        announceEl.textContent = button.textContent;
+        armTimer = setTimeout(disarm, CONFIRM_MS);
+        return;
     }
-    catch (err) {
-        document.getElementById('complete').innerHTML = 'Error';
+    if (Date.now() - armedAt < MIN_CONFIRM_DELAY_MS || (event && event.detail > 1)) return;
+    disarm();
+    await action();
+};
+
+const render = (status) => {
+    const state = status && status.state;
+    const site = status && status.site;
+    const busy = state === 'cleaning';
+
+    const focused = document.activeElement;
+    if (busy && (focused === cleanButton || focused === siteButton) && !focused.disabled) focusBeforeBusy = focused;
+    cleanButton.disabled = busy || nothingSelected;
+    siteButton.disabled = busy;
+    // Disabling the focused button drops keyboard focus; put it back afterwards.
+    if (!busy && focusBeforeBusy && !focusBeforeBusy.disabled) {
+        const lost = !document.activeElement || document.activeElement === document.body;
+        if (lost) focusBeforeBusy.focus();
+        focusBeforeBusy = null;
+    }
+
+    if (busy) {
+        disarm();
+        statusEl.textContent = site ? `Clearing ${site}...` : 'Cleaning...';
+    } else if (state === 'done') {
+        const when = status.at ? ` at ${timeOf(status.at)}` : '';
+        const note = status.note ? ` ${status.note}` : '';
+        statusEl.textContent = `${site ? `Cleared ${site}` : 'Cleaned'}${when}.${note}`;
+    } else if (state === 'error') {
+        statusEl.textContent = `Error: ${status.message || 'unknown error'}`;
+    } else {
+        statusEl.textContent = '';
+    }
+    // The result is on screen, so the toolbar badge has done its job.
+    if (state === 'done' || state === 'error') {
+        chrome.action.setBadgeText({ text: '' });
     }
 };
 
-document.getElementById('clearButton').addEventListener('click', clear);
+const showStoredStatus = async () => {
+    const { status } = await chrome.storage.session.get('status');
+    render(status);
+};
+
+const send = async (message, site) => {
+    render({ state: 'cleaning', site });
+    try {
+        const response = await chrome.runtime.sendMessage(message);
+        if (response && response.busy) {
+            // Another clean (from startup or another window) got there first.
+            await showStoredStatus();
+            if (!statusEl.textContent) statusEl.textContent = 'Another clean is already running.';
+        } else if (!response || !response.started) {
+            render({ state: 'error', message: site ? `${site} can't be cleared.` : "Couldn't start cleaning." });
+        }
+    } catch (err) {
+        render({ state: 'error', message: err && err.message ? err.message : String(err) });
+    }
+};
+
+const hostOf = (url) => {
+    try {
+        const parsed = new URL(url);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.host : null;
+    } catch {
+        return null;
+    }
+};
+
+cleanButton.addEventListener('click', confirmThen(cleanButton,
+    () => 'Click again to confirm',
+    () => send({ type: 'clean' }, null)));
+
+siteButton.addEventListener('click', confirmThen(siteButton,
+    () => `Click again to clear ${hostOf(activeTab.url)}`,
+    () => send({ type: 'cleanSite', url: activeTab.url, tabId: activeTab.id }, hostOf(activeTab.url))));
+
+settingsButton.addEventListener('click', () => chrome.runtime.openOptionsPage());
+
+// Extensions can't delete passwords on newer Chrome, but they can open
+// Chrome's own Delete browsing data page, where the user can tick Passwords.
+passwordsButton.addEventListener('click', () => {
+    chrome.tabs.create({ url: 'chrome://settings/clearBrowserData' });
+});
+
+const init = async () => {
+    const settings = await loadSettings();
+    const description = describeSettings(settings, passwordsBlocked);
+    scopeEl.textContent = description || 'Nothing is selected to clear. Choose what to clear in Settings.';
+    nothingSelected = !description;
+    passwordsButton.hidden = !(passwordsBlocked && settings.groups.passwords);
+
+    // activeTab lets the popup read the current tab's address. Websites only,
+    // and not incognito: Chrome would clear the site's data in the regular profile.
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+    if (tab && !tab.incognito && hostOf(tab.url)) {
+        activeTab = tab;
+        siteButton.hidden = false;
+        siteButton.title = `Clears cookies, site data and cache for ${hostOf(tab.url)}, then reloads the page. Cookies are cleared for the whole domain.`;
+    }
+
+    // The service worker owns the status; follow it so a reopened popup shows
+    // a clean that is still running or one that finished while it was closed.
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'session' && changes.status) render(changes.status.newValue);
+    });
+    await showStoredStatus();
+
+    // Wake the worker: if Chrome stopped it mid-clean, it now marks that clean
+    // as interrupted, and the change above updates this popup.
+    chrome.runtime.sendMessage({ type: 'status' }).catch(() => {});
+};
+
+init();
