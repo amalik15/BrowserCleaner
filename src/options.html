@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Browser Cleaner settings</title>
+    <style>
+      [hidden] {
+        display: none !important;
+      }
+
+      body {
+        font-family: system-ui, sans-serif;
+        font-size: 14px;
+        color: #202124;
+        margin: 16px 20px;
+        min-width: 360px;
+      }
+
+      h2 {
+        font-size: 15px;
+        margin: 20px 0 8px;
+      }
+
+      h2:first-child {
+        margin-top: 0;
+      }
+
+      label {
+        display: block;
+        margin: 6px 0;
+      }
+
+      .hint {
+        margin: 4px 0;
+        font-size: 12px;
+        color: #5f6368;
+      }
+
+      .error {
+        color: #d93025;
+      }
+
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        font: inherit;
+      }
+
+      #saved {
+        min-height: 1.2em;
+        margin-top: 16px;
+        color: #188038;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>Time range</h2>
+    <select id="range" aria-label="Time range"></select>
+    <p id="rangeNote" class="hint" hidden></p>
+
+    <h2>What to clear</h2>
+    <div id="groups"></div>
+    <label id="appsOption">
+      <input type="checkbox" id="includeApps">
+      Also clear data of installed web apps
+    </label>
+
+    <section id="keepSection">
+    <h2><label for="keepSites">Sites to keep signed in to</label></h2>
+    <textarea id="keepSites" rows="4" placeholder="mail.google.com&#10;github.com"></textarea>
+    <p class="hint">One site per line, like mail.google.com. Their cookies, site data and cache are kept. Their history, downloads, autofill data and (on older Chrome) saved passwords are still cleared. Cookies are kept for the whole domain: keeping mail.google.com keeps all google.com cookies.</p>
+    <p id="keepError" class="hint error" aria-live="polite"></p>
+    </section>
+
+    <h2>Automatic cleaning</h2>
+    <label>
+      <input type="checkbox" id="cleanOnStartup">
+      Clean when Chrome starts
+    </label>
+    <p id="startupHint" class="hint"></p>
+
+    <p id="saved" aria-live="polite"></p>
+
+    <script src="platform.js"></script>
+    <script src="settings.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>
