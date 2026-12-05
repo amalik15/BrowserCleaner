@@ -1,26 +1,38 @@
-// Stress tests for Browser Cleaner. Runs the extension's scripts in separate
-// VM contexts that share a fake Chrome (storage, messaging, badge, tabs).
-// Run with: npm test   (VERBOSE=1 npm test lists every check)
+// Stress tests for Browser Cleaner. Runs the built extension (dist/chrome and
+// dist/firefox) in separate VM contexts that share a fake browser (storage,
+// messaging, badge, tabs).
+// Run with: npm test   (builds first; VERBOSE=1 npm test lists every check)
 //
-// The fake follows real Chrome where it matters for these scripts:
+// The fake follows the real browsers where it matters for these scripts:
 // - a message to a stopped service worker starts it again;
 // - origin-filtered requests that include other data types are rejected;
 // - a tab's URL is unreadable once the user navigates away (activeTab);
-// - disabling the focused button drops keyboard focus to <body>.
+// - disabling the focused button drops keyboard focus to <body>;
+// - Firefox rejects what its source rejects: unknown data types and options,
+//   protectedWeb, and `since` with localStorage.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const read = (f) => fs.readFileSync(path.join(root, f), 'utf8');
-const SETTINGS = read('settings.js');
-const BG = read('background.js');
-const POPUP = read('BrowserCleaner.js');
-const OPTIONS = read('options.js');
+const FILES = {};
+for (const browser of ['chrome', 'firefox']) {
+    const read = (f) => fs.readFileSync(path.join(root, 'dist', browser, f), 'utf8');
+    FILES[browser] = {
+        PLATFORM: read('platform.js'), SETTINGS: read('settings.js'), BG: read('background.js'),
+        POPUP: read('BrowserCleaner.js'), OPTIONS: read('options.js'),
+        manifest: JSON.parse(read('manifest.json'))
+    };
+}
 
 const flush = async () => { for (let i = 0; i < 40; i++) await new Promise((r) => setImmediate(r)); };
 const UA = (v) => `Mozilla/5.0 (Macintosh) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Safari/537.36`;
+const FIREFOX_UA = (v) => `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:${v}.0) Gecko/20100101 Firefox/${v}.0`;
+// Firefox's browsingData schema: DataTypeSet and RemovalOptions properties.
+const FIREFOX_TYPES = ['cache', 'cookies', 'downloads', 'formData', 'history', 'indexedDB', 'localStorage',
+    'serverBoundCertificates', 'passwords', 'pluginData', 'serviceWorkers'];
+const FIREFOX_OPTIONS = ['since', 'hostnames', 'cookieStoreId', 'originTypes'];
 const EXT_ID = 'abcdefghijklmnopabcdefghijklmnop';
 const DAY = 86400000;
 const ALL_TYPES = ['appcache', 'cache', 'cacheStorage', 'cookies', 'downloads', 'fileSystems', 'formData', 'history',
@@ -29,6 +41,7 @@ const FILTERABLE = ['cookies', 'localStorage', 'indexedDB', 'fileSystems', 'cach
 const NON_FILTERABLE_ERROR = "At least one data type doesn't support filtering by origin.";
 const POLICY_ERROR = 'Browsing history and downloads are not permitted to be removed.';
 const listenerErrors = [];
+const GROUP_IDS = ['history', 'downloads', 'cookies', 'cache', 'formData', 'passwords'];
 const NONE = { history: false, downloads: false, cookies: false, cache: false, formData: false, passwords: false };
 
 let fail = 0;
@@ -105,7 +118,12 @@ function fakeDocument(ids, hiddenIds = []) {
     return { els, document };
 }
 
-function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { id: 7, url: 'https://mail.google.com/inbox', incognito: false } } = {}) {
+function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, platform = 'chrome', firefoxVersion = 145,
+    tab = { id: 7, url: 'https://mail.google.com/inbox', incognito: false } } = {}) {
+    const F = FILES[platform];
+    const userAgent = platform === 'chrome' ? UA(chromeMajor) : FIREFOX_UA(firefoxVersion);
+    // Chrome code must use `chrome`, Firefox code `browser`: expose only that one.
+    const apiGlobal = (api) => (platform === 'chrome' ? { chrome: api } : { browser: api });
     const stores = { session: {}, local: {} };
     const changeListeners = new Set();
     const messageListeners = new Set();
@@ -160,6 +178,18 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { i
         browsingData: {
             remove: async (opts, types) => {
                 b.removeCalls.push({ opts: structuredClone(opts), types: structuredClone(types) });
+                if (platform === 'firefox') {
+                    // Firefox's schema and ext-browsingData.js.
+                    const badType = Object.keys(types).find((t) => !FIREFOX_TYPES.includes(t));
+                    if (badType) throw new Error(`Type error for parameter dataToRemove (Unexpected property "${badType}")`);
+                    const badOption = Object.keys(opts).find((o) => !FIREFOX_OPTIONS.includes(o));
+                    if (badOption) throw new Error(`Type error for parameter options (Unexpected property "${badOption}")`);
+                    if (opts.originTypes && (opts.originTypes.protectedWeb || opts.originTypes.extension)) {
+                        throw new Error('Firefox does not support protectedWeb or extension as originTypes.');
+                    }
+                    if (types.localStorage && 'since' in opts) throw new Error("Firefox does not support clearing localStorage with 'since'.");
+                    return removeImpl(types, b.removeCalls.length, opts);
+                }
                 // Real Chrome: origin filters only work with cookies, storage and cache.
                 if ((opts.origins || opts.excludeOrigins) && Object.keys(types).some((t) => !FILTERABLE.includes(t)
                     && !['appcache', 'pluginData', 'passwords'].includes(t))) {
@@ -189,10 +219,18 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { i
     b.startWorker = () => {
         const timers = fakeTimers();
         const owner = {};
-        const ctx = { chrome: b.chromeFor(owner), console: { error() {} }, URL, Date, navigator: { userAgent: UA(b.chromeMajor) }, ...timers.api };
-        ctx.importScripts = (f) => { if (f !== 'settings.js') throw new Error(`unexpected import ${f}`); vm.runInContext(SETTINGS, ctx); };
-        vm.createContext(ctx);
-        vm.runInContext(BG, ctx);
+        const ctx = { ...apiGlobal(b.chromeFor(owner)), console: { error() {} }, URL, Date, navigator: { userAgent }, ...timers.api };
+        const bg = F.manifest.background;
+        if (bg.service_worker) {
+            // Chrome: a service worker that loads the shared files itself.
+            ctx.importScripts = (...files) => { for (const f of files) vm.runInContext(F[{ 'platform.js': 'PLATFORM', 'settings.js': 'SETTINGS' }[f]], ctx); };
+            vm.createContext(ctx);
+            vm.runInContext(F.BG, ctx);
+        } else {
+            // Firefox: a background page running the manifest's scripts in order.
+            vm.createContext(ctx);
+            for (const f of bg.scripts) vm.runInContext(F[{ 'platform.js': 'PLATFORM', 'settings.js': 'SETTINGS', 'background.js': 'BG' }[f]], ctx);
+        }
         b.worker = { owner, timers };
         b.workerDead = false;
         b.workerStarts++;
@@ -212,11 +250,12 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { i
         const clock = fakeClock();
         const owner = {};
         const pageListeners = {};
-        const ctx = { document, navigator: { userAgent: UA(b.chromeMajor) }, chrome: b.chromeFor(owner),
+        const ctx = { document, navigator: { userAgent }, ...apiGlobal(b.chromeFor(owner)),
             console: { error() {} }, URL, Date: clock.Date, ...timers.api,
             window: { addEventListener: (e, f) => { (pageListeners[e] ||= []).push(f); } } };
         vm.createContext(ctx);
-        vm.runInContext(SETTINGS, ctx);
+        vm.runInContext(F.PLATFORM, ctx);
+        vm.runInContext(F.SETTINGS, ctx);
         vm.runInContext(script, ctx);
         return {
             els, timers, ctx, document,
@@ -227,7 +266,7 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { i
         };
     };
     b.openPopup = async () => {
-        const p = page(POPUP, ['complete', 'announce', 'scope', 'clearButton', 'siteButton', 'settingsButton', 'passwordsButton'],
+        const p = page(F.POPUP, ['complete', 'announce', 'scope', 'clearButton', 'siteButton', 'settingsButton', 'passwordsButton'],
             ['siteButton', 'passwordsButton']);
         p.els.clearButton.textContent = 'Clean';
         p.els.siteButton.textContent = 'This site only';
@@ -235,7 +274,8 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { i
         return p;
     };
     b.openOptions = async ({ wait = true } = {}) => {
-        const p = page(OPTIONS, ['range', 'groups', 'includeApps', 'keepSites', 'keepError', 'cleanOnStartup', 'startupHint', 'saved']);
+        const p = page(F.OPTIONS, ['range', 'rangeNote', 'groups', 'appsOption', 'includeApps', 'keepSection', 'keepSites', 'keepError',
+            'cleanOnStartup', 'startupHint', 'saved']);
         if (wait) await flush();
         return p;
     };
@@ -243,10 +283,17 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, tab = { i
 }
 
 const deferred = () => { let resolve; const p = new Promise((a) => { resolve = a; }); return { p, resolve }; };
-const settingsCtx = () => { const ctx = { URL, Date }; vm.createContext(ctx); vm.runInContext(SETTINGS, ctx); return ctx; };
+const settingsCtx = (platform = 'chrome', userAgent = UA(158)) => {
+    const ctx = { URL, Date, navigator: { userAgent } };
+    vm.createContext(ctx);
+    vm.runInContext(FILES[platform].PLATFORM, ctx);
+    vm.runInContext(FILES[platform].SETTINGS, ctx);
+    return ctx;
+};
 const run = (ctx, code) => vm.runInContext(code, ctx);
-// A deliberate confirmation: second click well after the first.
-const confirmClick = async (p, id) => { await p.click(id); p.advance(800); await p.click(id); await flush(); };
+// A deliberate confirmation: second click well after the first. Real browsers
+// usually report it as part of a double-click (detail 2), so the fake does too.
+const confirmClick = async (p, id) => { await p.click(id, { detail: 1 }); p.advance(800); await p.click(id, { detail: 2 }); await flush(); };
 
 // ---------- settings.js ----------
 section('settings.js');
@@ -284,7 +331,7 @@ section('settings.js');
     const build = (settings, site, now = 1e12) => JSON.parse(JSON.stringify(run(s, `buildRequests(normalizeSettings(${JSON.stringify(settings)}), ${JSON.stringify(site)}, ${now})`)));
     let r = build({}, null);
     check('default: one request with all 14 types, all time',
-        r.length === 1 && ALL_TYPES.every((t) => r[0].dataToRemove[t]) && Object.keys(r[0].dataToRemove).length === 14 && r[0].options.since === 0
+        r.length === 1 && ALL_TYPES.every((t) => r[0].dataToRemove[t]) && Object.keys(r[0].dataToRemove).length === 14 && !('since' in r[0].options)
         && r[0].options.originTypes.protectedWeb === false && !('origins' in r[0].options) && !('excludeOrigins' in r[0].options));
     r = build({ range: 'week' }, null);
     check('range: last 7 days', r[0].options.since === 1e12 - 7 * DAY);
@@ -307,12 +354,13 @@ section('settings.js');
     check('keep-list with no site data selected -> no filtered request', r.length === 1 && !r[0].options.excludeOrigins);
     r = build({ range: 'day' }, 'https://mail.google.com');
     check('site only: both schemes, all time, site-data types, apps included',
-        r.length === 1 && JSON.stringify(r[0].options.origins) === '["https://mail.google.com","http://mail.google.com"]' && r[0].options.since === 0
+        r.length === 1 && JSON.stringify(r[0].options.origins) === '["https://mail.google.com","http://mail.google.com"]' && !('since' in r[0].options)
         && r[0].options.originTypes.protectedWeb === true && Object.keys(r[0].dataToRemove).sort().join() === [...FILTERABLE].sort().join());
     r = build({}, 'http://localhost:8080');
     check('site only keeps the port', JSON.stringify(r[0].options.origins) === '["https://localhost:8080","http://localhost:8080"]');
 
-    const describe = (settings, blocked) => run(s, `describeSettings(normalizeSettings(${JSON.stringify(settings)}), ${blocked})`);
+    const old = settingsCtx('chrome', UA(120));
+    const describe = (settings, blocked) => run(blocked ? s : old, `describeSettings(normalizeSettings(${JSON.stringify(settings)}))`);
     check('description: everything, Chrome 158', describe({}, true) === 'Deletes all browsing history, download history, cookies and site data, cached images and files and autofill form data.');
     check('description: passwords on old Chrome', /and saved passwords\.$/.test(describe({}, false)));
     check('description: keep-list only mentioned with cookies', /Keeps 1 site signed in\.$/.test(describe({ keepSites: ['a.com'] }, true))
@@ -321,7 +369,7 @@ section('settings.js');
 
     // Fuzz: every selected type requested exactly once, and no request that
     // Chrome would reject (filters with other types, or both filters).
-    const groupTypes = JSON.parse(JSON.stringify(run(s, 'GROUPS'))).reduce((m, g) => ({ ...m, [g.id]: g.types }), {});
+    const groupTypes = JSON.parse(JSON.stringify(run(s, 'PLATFORM.groupTypes')));
     const ranges = ['hour', 'day', 'week', 'month', 'all'];
     let fuzzOk = true;
     let fuzzMsg = '';
@@ -375,10 +423,11 @@ section('confirmation can not be bypassed');
     for (let i = 0; i < 20; i++) { p.advance(20); await p.click('clearButton'); }
     await flush();
     check('held Enter (20 repeats over 400ms) does not clean', b.removeCalls.length === 0);
+    // A real browser reports a deliberate second click as detail 2 when it
+    // falls inside the OS double-click interval; it must still confirm.
     p.advance(200); await p.click('clearButton', { detail: 2 }); await flush();
-    check('second click of a double-click is ignored even when late', b.removeCalls.length === 0);
-    await p.click('clearButton', { detail: 1 }); await flush();
-    check('a deliberate click then cleans', b.removeCalls.length === 1);
+    check('confirming click inside the OS double-click interval still cleans', b.removeCalls.length === 1);
+    check('popup shows the result', /^Cleaned at /.test(p.els.complete.textContent), p.els.complete.textContent);
 }
 
 section('focus');
@@ -733,6 +782,125 @@ section('settings page');
     const b = makeBrowser({ chromeMajor: 120 }); const o = await b.openOptions();
     const pw = o.els.groups.children.find((l) => l.children[0].id === 'group-passwords');
     check('no passwords note on Chrome 120', pw.children.length === 2);
+}
+
+// ---------- Firefox ----------
+section('firefox: settings.js');
+{
+    const s = settingsCtx('firefox', FIREFOX_UA(145));
+    const build = (settings, site, now = 1e12) => JSON.parse(JSON.stringify(run(s, `buildRequests(normalizeSettings(${JSON.stringify(settings)}), ${JSON.stringify(site)}, ${now})`)));
+    const ffTypes = ['history', 'downloads', 'cookies', 'localStorage', 'indexedDB', 'serviceWorkers', 'cache', 'formData', 'passwords'];
+    let r = build({}, null);
+    check('firefox default: one request, only Firefox data types, no since, no originTypes',
+        r.length === 1 && Object.keys(r[0].dataToRemove).sort().join() === [...ffTypes].sort().join()
+        && Object.keys(r[0].options).length === 0);
+    r = build({ includeApps: true, keepSites: ['mail.google.com'] }, null);
+    check('firefox: installed-apps and keep-list settings are not sent', r.length === 1 && Object.keys(r[0].options).length === 0);
+    r = build({ range: 'week' }, null);
+    check('firefox ranged clean: since set, localStorage/indexedDB/serviceWorkers skipped, cookies and cache kept',
+        r.length === 1 && r[0].options.since === 1e12 - 7 * DAY && !r[0].dataToRemove.localStorage && !r[0].dataToRemove.indexedDB
+        && !r[0].dataToRemove.serviceWorkers && r[0].dataToRemove.cookies && r[0].dataToRemove.cache);
+    r = build({ range: 'hour', groups: { ...NONE, cookies: true } }, null);
+    check('firefox ranged, cookies group only: just cookies', r.length === 1 && Object.keys(r[0].dataToRemove).join() === 'cookies');
+    r = build({}, 'https://mail.google.com');
+    check('firefox site only: hostnames, site types, nothing else',
+        r.length === 1 && JSON.stringify(r[0].options) === '{"hostnames":["mail.google.com"]}'
+        && Object.keys(r[0].dataToRemove).sort().join() === ['cache', 'cookies', 'indexedDB', 'localStorage', 'serviceWorkers'].join());
+    r = build({}, 'http://localhost:8080');
+    check('firefox site only: hostname without port', JSON.stringify(r[0].options.hostnames) === '["localhost"]');
+    const describe = (settings) => run(s, `describeSettings(normalizeSettings(${JSON.stringify(settings)}))`);
+    check('firefox description includes passwords', /and saved passwords\.$/.test(describe({})));
+    check('firefox description never mentions the keep-list', !/Keeps/.test(describe({ keepSites: ['a.com'] })));
+    check('firefox: passwords never blocked', run(s, 'passwordsBlocked()') === false);
+
+    // Fuzz: no request Firefox's schema or implementation would reject.
+    const ranges = ['hour', 'day', 'week', 'month', 'all'];
+    let ok = true;
+    let msg = '';
+    let seed = 777;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    for (let i = 0; i < 3000 && ok; i++) {
+        const groups = Object.fromEntries(GROUP_IDS.map((g) => [g, rand() < 0.5]));
+        const settings = { range: ranges[Math.floor(rand() * 5)], groups, includeApps: rand() < 0.5, keepSites: rand() < 0.5 ? ['a.com'] : [] };
+        for (const q of build(settings, rand() < 0.2 ? 'https://x.example:8443' : null)) {
+            const types = Object.keys(q.dataToRemove);
+            if (!types.length) { ok = false; msg = 'empty request'; }
+            if (types.some((t) => !FIREFOX_TYPES.includes(t))) { ok = false; msg = `type ${types}`; }
+            if (Object.keys(q.options).some((o) => !FIREFOX_OPTIONS.includes(o))) { ok = false; msg = `option ${JSON.stringify(q.options)}`; }
+            if (q.options.originTypes) { ok = false; msg = 'originTypes sent'; }
+            if (q.dataToRemove.localStorage && 'since' in q.options) { ok = false; msg = 'localStorage with since'; }
+        }
+    }
+    check('firefox fuzz 3000 random settings: nothing Firefox would reject', ok, msg);
+}
+
+section('firefox: popup and background page');
+{
+    const b = makeBrowser({ platform: 'firefox' }); b.startWorker(); const p = await b.openPopup();
+    check('firefox scope text includes passwords', /and saved passwords\.$/.test(p.els.scope.textContent), p.els.scope.textContent);
+    check('firefox: no passwords-settings link', p.els.passwordsButton.hidden);
+    await confirmClick(p, 'clearButton');
+    check('firefox full clean succeeds', b.removeCalls.length === 1 && /^Cleaned at /.test(p.els.complete.textContent), p.els.complete.textContent);
+    check('firefox badge cleared while popup open', b.badge.text === '');
+}
+{
+    const b = makeBrowser({ platform: 'firefox' }); b.startWorker();
+    await b.setSettings({ range: 'day', includeApps: true, keepSites: ['mail.google.com'], cleanOnStartup: true });
+    await b.browserStarted(); await flush();
+    check('firefox: settings carried over from Chrome-style storage still clean without errors',
+        b.removeCalls.length === 1 && b.stores.session.status.state === 'done', JSON.stringify(b.stores.session.status));
+}
+{
+    const b = makeBrowser({ platform: 'firefox' }); b.startWorker(); const p = await b.openPopup();
+    check('firefox site link shown', !p.els.siteButton.hidden);
+    await confirmClick(p, 'siteButton');
+    check('firefox site clean uses hostnames and reloads',
+        JSON.stringify(b.removeCalls[0].opts) === '{"hostnames":["mail.google.com"]}' && JSON.stringify(b.reloads) === '[7]'
+        && /^Cleared mail\.google\.com at /.test(p.els.complete.textContent));
+}
+{
+    const b = makeBrowser({ platform: 'firefox', tab: { id: 2, url: 'https://a.example/', incognito: true } }); b.startWorker();
+    const p = await b.openPopup();
+    check('firefox: site link hidden in private windows', p.els.siteButton.hidden);
+}
+{
+    const b = makeBrowser({ platform: 'firefox', removeImpl: () => new Promise(() => {}) }); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'clearButton'); p.close(); b.killWorker();
+    p = await b.openPopup();
+    check('firefox: unloaded background page restarted, interrupted clean reported',
+        b.workerStarts === 2 && /^Error: The last clean was interrupted/.test(p.els.complete.textContent));
+}
+
+section('firefox: settings page');
+{
+    const b = makeBrowser({ platform: 'firefox' }); const o = await b.openOptions();
+    check('firefox: installed-apps option hidden', o.els.appsOption.hidden);
+    check('firefox: keep-list hidden', o.els.keepSection.hidden);
+    check('firefox: time-range note shown', !o.els.rangeNote.hidden && /Firefox can only clear site data for All time/.test(o.els.rangeNote.textContent));
+    const pw = o.els.groups.children.find((l) => l.children[0].id === 'group-passwords');
+    check('firefox: no passwords note', pw.children.length === 2);
+    o.els.range.value = 'week';
+    await o.els.range.fire('change'); await flush();
+    check('firefox settings save', b.stores.local.settings.range === 'week');
+}
+{
+    const b = makeBrowser(); const o = await b.openOptions();
+    check('chrome: installed-apps option, keep-list shown; no range note', !o.els.appsOption.hidden && !o.els.keepSection.hidden && o.els.rangeNote.hidden);
+}
+
+section('manifests');
+{
+    const c = FILES.chrome.manifest;
+    const f = FILES.firefox.manifest;
+    check('chrome manifest: service worker, no Firefox settings', c.background.service_worker === 'background.js' && !c.browser_specific_settings);
+    check('firefox manifest: background scripts in load order, no service worker',
+        JSON.stringify(f.background.scripts) === '["platform.js","settings.js","background.js"]' && !f.background.service_worker);
+    check('firefox manifest: extension id and no-data-collection declaration',
+        /^(\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}|[a-zA-Z0-9-._]+@[a-zA-Z0-9-._]+)$/i.test(f.browser_specific_settings.gecko.id)
+        && JSON.stringify(f.browser_specific_settings.gecko.data_collection_permissions) === '{"required":["none"]}');
+    const shared = ['manifest_version', 'name', 'description', 'version', 'permissions', 'icons', 'action', 'options_ui', 'commands'];
+    const diff = shared.filter((k) => JSON.stringify(c[k]) !== JSON.stringify(f[k]));
+    check('chrome and firefox manifests agree on shared keys (version, name, permissions...)', diff.length === 0, diff.join(', '));
 }
 
 check('no storage listener ever threw', listenerErrors.length === 0, listenerErrors.map(String).join('; '));

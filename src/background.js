@@ -1,9 +1,11 @@
-// Runs cleanups in the service worker so they keep going, and their result is
-// still reported, if the popup closes mid-clean.
-importScripts('settings.js');
+// Runs cleanups in the background script so they keep going, and their result
+// is still reported, if the popup closes mid-clean.
+// Chrome runs this as a service worker and loads the shared files here;
+// Firefox runs it as a background page that lists them in the manifest.
+if (typeof importScripts === 'function') importScripts('platform.js', 'settings.js');
 
-// Calling an extension API resets the worker's idle timer (Chrome 110+), so
-// a long clean is not cut off after 30 seconds.
+// Calling an extension API resets the idle timer (Chrome 110+; Firefox's
+// background pages behave the same), so a long clean isn't cut off.
 const KEEPALIVE_MS = 20000;
 
 const NOTHING_SELECTED = 'Nothing is selected to clear. Choose what to clear in Settings.';
@@ -15,11 +17,11 @@ const POLICY_BLOCKABLE = ['history', 'downloads'];
 
 let current = null;
 
-const setStatus = (status) => chrome.storage.session.set({ status });
+const setStatus = (status) => ext.storage.session.set({ status });
 
 const setBadge = async (text, color) => {
-    if (color) await chrome.action.setBadgeBackgroundColor({ color });
-    await chrome.action.setBadgeText({ text });
+    if (color) await ext.action.setBadgeBackgroundColor({ color });
+    await ext.action.setBadgeText({ text });
 };
 
 const without = (dataToRemove, types) =>
@@ -32,7 +34,7 @@ const runRequest = async ({ options, dataToRemove }) => {
     // At most one retry per reason, so this always ends.
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
-            await chrome.browsingData.remove(options, types);
+            await ext.browsingData.remove(options, types);
             return note;
         } catch (err) {
             const message = String(err && err.message);
@@ -59,8 +61,8 @@ const runRequest = async ({ options, dataToRemove }) => {
 // access ends when the user navigates away, so the URL is then unreadable.
 const reloadIfStillOn = async (tabId, origin) => {
     try {
-        const tab = await chrome.tabs.get(tabId);
-        if (tab && tab.url && new URL(tab.url).origin === origin) await chrome.tabs.reload(tabId);
+        const tab = await ext.tabs.get(tabId);
+        if (tab && tab.url && new URL(tab.url).origin === origin) await ext.tabs.reload(tabId);
     } catch {
         // The tab was closed meanwhile; nothing to reload.
     }
@@ -72,7 +74,7 @@ const run = (job) => {
     if (current) return false;
     const site = job.site ? job.site.host : null;
     current = (async () => {
-        const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), KEEPALIVE_MS);
+        const keepAlive = setInterval(() => ext.runtime.getPlatformInfo(), KEEPALIVE_MS);
         try {
             await setStatus({ state: 'cleaning', site, at: Date.now() });
             const settings = await loadSettings();
@@ -118,15 +120,15 @@ const siteJob = (url, tabId) => {
 // A stored "cleaning" status with no clean running in this worker means Chrome
 // stopped the previous worker mid-clean; its result was never recorded.
 const recoverInterrupted = async () => {
-    const { status } = await chrome.storage.session.get('status');
+    const { status } = await ext.storage.session.get('status');
     if (status && status.state === 'cleaning' && !current) {
         await setBadge('!', '#d93025');
         await setStatus({ state: 'error', site: status.site || null, message: INTERRUPTED, at: Date.now() });
     }
 };
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (sender.id !== chrome.runtime.id || !message) return;
+ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (sender.id !== ext.runtime.id || !message) return;
     if (message.type === 'clean') {
         sendResponse(run({ site: null }) ? { started: true } : { started: false, busy: true });
     } else if (message.type === 'cleanSite') {
@@ -143,7 +145,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 });
 
-chrome.runtime.onStartup.addListener(async () => {
+ext.runtime.onStartup.addListener(async () => {
     const settings = await loadSettings();
     if (settings.cleanOnStartup) run({ site: null });
 });

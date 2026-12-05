@@ -1,4 +1,4 @@
-// Popup. Settings, GROUPS, describeSettings etc. come from settings.js.
+// Popup. ext, PLATFORM, GROUPS, describeSettings etc. come from platform.js and settings.js.
 const statusEl = document.getElementById('complete');
 const announceEl = document.getElementById('announce');
 const scopeEl = document.getElementById('scope');
@@ -11,8 +11,6 @@ const passwordsButton = document.getElementById('passwordsButton');
 const CONFIRM_MS = 4000;
 // A second click sooner than this is a double-click or a held key, not a confirmation.
 const MIN_CONFIRM_DELAY_MS = 500;
-
-const passwordsBlocked = chromeMajorVersion() >= PASSWORDS_BLOCKED_SINCE;
 
 let nothingSelected = false;
 let activeTab = null;
@@ -39,7 +37,7 @@ function disarm() {
 }
 
 // First click only arms the button: cleaning can't be undone.
-const confirmThen = (button, armedText, action) => async (event) => {
+const confirmThen = (button, armedText, action) => async () => {
     if (armedButton !== button) {
         disarm();
         armedButton = button;
@@ -51,7 +49,10 @@ const confirmThen = (button, armedText, action) => async (event) => {
         armTimer = setTimeout(disarm, CONFIRM_MS);
         return;
     }
-    if (Date.now() - armedAt < MIN_CONFIRM_DELAY_MS || (event && event.detail > 1)) return;
+    // Only timing is checked. event.detail can't be used: the OS double-click
+    // interval (often a second or more on macOS) makes a deliberate "click
+    // again" count as a double-click.
+    if (Date.now() - armedAt < MIN_CONFIRM_DELAY_MS) return;
     disarm();
     await action();
 };
@@ -86,19 +87,19 @@ const render = (status) => {
     }
     // The result is on screen, so the toolbar badge has done its job.
     if (state === 'done' || state === 'error') {
-        chrome.action.setBadgeText({ text: '' });
+        ext.action.setBadgeText({ text: '' });
     }
 };
 
 const showStoredStatus = async () => {
-    const { status } = await chrome.storage.session.get('status');
+    const { status } = await ext.storage.session.get('status');
     render(status);
 };
 
 const send = async (message, site) => {
     render({ state: 'cleaning', site });
     try {
-        const response = await chrome.runtime.sendMessage(message);
+        const response = await ext.runtime.sendMessage(message);
         if (response && response.busy) {
             // Another clean (from startup or another window) got there first.
             await showStoredStatus();
@@ -128,24 +129,25 @@ siteButton.addEventListener('click', confirmThen(siteButton,
     () => `Click again to clear ${hostOf(activeTab.url)}`,
     () => send({ type: 'cleanSite', url: activeTab.url, tabId: activeTab.id }, hostOf(activeTab.url))));
 
-settingsButton.addEventListener('click', () => chrome.runtime.openOptionsPage());
+settingsButton.addEventListener('click', () => ext.runtime.openOptionsPage());
 
 // Extensions can't delete passwords on newer Chrome, but they can open
 // Chrome's own Delete browsing data page, where the user can tick Passwords.
 passwordsButton.addEventListener('click', () => {
-    chrome.tabs.create({ url: 'chrome://settings/clearBrowserData' });
+    ext.tabs.create({ url: PLATFORM.passwordsSettingsUrl });
 });
 
 const init = async () => {
     const settings = await loadSettings();
-    const description = describeSettings(settings, passwordsBlocked);
+    const description = describeSettings(settings);
     scopeEl.textContent = description || 'Nothing is selected to clear. Choose what to clear in Settings.';
     nothingSelected = !description;
-    passwordsButton.hidden = !(passwordsBlocked && settings.groups.passwords);
+    passwordsButton.hidden = !(passwordsBlocked() && PLATFORM.passwordsSettingsUrl && settings.groups.passwords);
 
     // activeTab lets the popup read the current tab's address. Websites only,
-    // and not incognito: Chrome would clear the site's data in the regular profile.
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+    // and not private windows: the browser would clear the site's data in the
+    // regular profile instead.
+    const [tab] = await ext.tabs.query({ active: true, currentWindow: true }).catch(() => []);
     if (tab && !tab.incognito && hostOf(tab.url)) {
         activeTab = tab;
         siteButton.hidden = false;
@@ -154,14 +156,14 @@ const init = async () => {
 
     // The service worker owns the status; follow it so a reopened popup shows
     // a clean that is still running or one that finished while it was closed.
-    chrome.storage.onChanged.addListener((changes, area) => {
+    ext.storage.onChanged.addListener((changes, area) => {
         if (area === 'session' && changes.status) render(changes.status.newValue);
     });
     await showStoredStatus();
 
     // Wake the worker: if Chrome stopped it mid-clean, it now marks that clean
     // as interrupted, and the change above updates this popup.
-    chrome.runtime.sendMessage({ type: 'status' }).catch(() => {});
+    ext.runtime.sendMessage({ type: 'status' }).catch(() => {});
 };
 
 init();

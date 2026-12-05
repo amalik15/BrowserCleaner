@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "Browser Cleaner",
+  "description": "Clear your browsing data from the toolbar.",
+  "version": "1.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{1609ce9f-4426-50b5-be47-2b9e4d46ede8}",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "permissions": [
+    "browsingData",
+    "storage",
+    "activeTab"
+  ],
+  "background": {
+    "scripts": ["platform.js", "settings.js", "background.js"]
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "Cleaner.png"
+  },
+  "action": {
+    "default_popup": "BrowserCleaner.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    },
+    "default_title": "Browser Cleaner"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+F",
+        "mac": "MacCtrl+Shift+F"
+      },
+      "description": "Open Browser Cleaner"
+    }
+  }
+}

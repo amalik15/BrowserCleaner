@@ -1,5 +1,6 @@
 // Settings and cleanup rules shared by the popup, the settings page and the
-// service worker.
+// background script. Browser differences come from PLATFORM (platform.js),
+// which is loaded first.
 
 const RANGES = [
     { id: 'hour', label: 'Last hour', ms: 60 * 60 * 1000 },
@@ -9,33 +10,22 @@ const RANGES = [
     { id: 'all', label: 'All time', ms: 0 }
 ];
 
-// What the user picks from, grouped the way Chrome's own dialog groups it.
+// What the user picks from, grouped the way the browsers' own dialogs group
+// it. The browsingData types behind each group come from PLATFORM.groupTypes.
 const GROUPS = [
-    { id: 'history', label: 'Browsing history', types: ['history'] },
-    { id: 'downloads', label: 'Download history', types: ['downloads'] },
-    {
-        id: 'cookies',
-        label: 'Cookies and site data',
-        types: ['cookies', 'localStorage', 'indexedDB', 'fileSystems', 'cacheStorage',
-            'serviceWorkers', 'appcache', 'webSQL', 'pluginData']
-    },
-    { id: 'cache', label: 'Cached images and files', types: ['cache'] },
-    { id: 'formData', label: 'Autofill form data', types: ['formData'] },
-    { id: 'passwords', label: 'Saved passwords', types: ['passwords'] }
+    { id: 'history', label: 'Browsing history' },
+    { id: 'downloads', label: 'Download history' },
+    { id: 'cookies', label: 'Cookies and site data' },
+    { id: 'cache', label: 'Cached images and files' },
+    { id: 'formData', label: 'Autofill form data' },
+    { id: 'passwords', label: 'Saved passwords' }
 ];
 
-// Types Chrome can limit to, or exclude, specific sites. Mixing any other
-// type into a site-filtered request makes Chrome reject the whole request.
-// (WebSQL is filterable too; it's also deprecated, so newer Chrome ignores it.)
-const SITE_FILTERABLE = ['cookies', 'localStorage', 'indexedDB', 'fileSystems',
-    'cacheStorage', 'serviceWorkers', 'webSQL', 'cache'];
+const LEGACY = PLATFORM.legacy;
 
-// Deprecated types: still accepted, still honored by older Chrome (passwords
-// works before Chrome 144), ignored by newer Chrome.
-const LEGACY = ['appcache', 'webSQL', 'pluginData', 'passwords'];
-
-// Chrome 144+ no longer lets extensions delete saved passwords.
-const PASSWORDS_BLOCKED_SINCE = 144;
+// True where the browser no longer lets extensions delete saved passwords.
+const passwordsBlocked = () =>
+    PLATFORM.passwordsBlockedSince != null && PLATFORM.browserVersion() >= PLATFORM.passwordsBlockedSince;
 
 const DEFAULT_SETTINGS = {
     range: 'all',
@@ -99,50 +89,53 @@ const normalizeSettings = (stored) => {
 };
 
 const loadSettings = async () => {
-    const { settings } = await chrome.storage.local.get('settings');
+    const { settings } = await ext.storage.local.get('settings');
     return normalizeSettings(settings);
 };
 
 const saveSettings = (settings) =>
-    chrome.storage.local.set({ settings: normalizeSettings(settings) });
-
-const bothSchemes = (host) => [`https://${host}`, `http://${host}`];
+    ext.storage.local.set({ settings: normalizeSettings(settings) });
 
 const typeSet = (types) => Object.fromEntries(types.map((t) => [t, true]));
 
-// Turns settings into the chrome.browsingData.remove calls to make.
+// Turns settings into the browsingData.remove calls to make.
 // With a site origin, clears only that site's cookies, storage and cache.
 const buildRequests = (settings, siteOrigin, now = Date.now()) => {
     if (siteOrigin) {
         return [{
             options: {
-                since: 0,
                 // The user picked this site, so clear it even if it's an installed app.
-                originTypes: { unprotectedWeb: true, protectedWeb: true },
-                origins: bothSchemes(new URL(siteOrigin).host)
+                ...(PLATFORM.supportsInstalledApps ? { originTypes: { unprotectedWeb: true, protectedWeb: true } } : {}),
+                ...PLATFORM.onlySites([new URL(siteOrigin).host])
             },
-            dataToRemove: typeSet(SITE_FILTERABLE)
+            dataToRemove: typeSet(PLATFORM.siteFilterable)
         }];
     }
 
     const range = RANGES.find((r) => r.id === settings.range);
-    const base = {
-        since: range && range.ms ? now - range.ms : 0,
-        originTypes: { unprotectedWeb: true, protectedWeb: settings.includeApps }
-    };
-    const types = GROUPS.filter((g) => settings.groups[g.id]).flatMap((g) => g.types);
+    const since = range && range.ms ? now - range.ms : null;
+    // "All time" sends no `since` at all: Firefox rejects some types if it's present.
+    const base = {};
+    if (since) base.since = since;
+    if (PLATFORM.supportsInstalledApps) {
+        base.originTypes = { unprotectedWeb: true, protectedWeb: settings.includeApps };
+    }
+
+    let types = GROUPS.filter((g) => settings.groups[g.id]).flatMap((g) => PLATFORM.groupTypes[g.id]);
+    // Types the browser can't limit to a time range are skipped for shorter ranges.
+    if (since) types = types.filter((t) => !PLATFORM.rangeless.includes(t));
     if (!types.length) return [];
 
-    const keep = settings.keepSites.flatMap(bothSchemes);
+    const keep = PLATFORM.exceptSites ? settings.keepSites : [];
     if (!keep.length) return [{ options: base, dataToRemove: typeSet(types) }];
 
     // The keep-list only applies to cookies, storage and cache; everything else
     // goes in a second, unfiltered request.
-    const filtered = types.filter((t) => SITE_FILTERABLE.includes(t));
-    const rest = types.filter((t) => !SITE_FILTERABLE.includes(t));
+    const filtered = types.filter((t) => PLATFORM.siteFilterable.includes(t));
+    const rest = types.filter((t) => !PLATFORM.siteFilterable.includes(t));
     const requests = [];
     if (filtered.length) {
-        requests.push({ options: { ...base, excludeOrigins: keep }, dataToRemove: typeSet(filtered) });
+        requests.push({ options: { ...base, ...PLATFORM.exceptSites(keep) }, dataToRemove: typeSet(filtered) });
     }
     if (rest.length) {
         requests.push({ options: base, dataToRemove: typeSet(rest) });
@@ -153,24 +146,21 @@ const buildRequests = (settings, siteOrigin, now = Date.now()) => {
 const listOf = (items) =>
     items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 
-// What will actually be deleted: selected groups, minus passwords where Chrome blocks them.
-const effectiveGroups = (settings, passwordsBlocked) =>
-    GROUPS.filter((g) => settings.groups[g.id] && !(g.id === 'passwords' && passwordsBlocked));
+// What will actually be deleted: selected groups, minus passwords where the browser blocks them.
+const effectiveGroups = (settings) =>
+    GROUPS.filter((g) => settings.groups[g.id] && !(g.id === 'passwords' && passwordsBlocked()));
 
 // One sentence saying what a clean deletes, or null if nothing is selected.
-const describeSettings = (settings, passwordsBlocked) => {
-    const labels = effectiveGroups(settings, passwordsBlocked).map((g) => g.label.toLowerCase());
+const describeSettings = (settings) => {
+    const labels = effectiveGroups(settings).map((g) => g.label.toLowerCase());
     if (!labels.length) return null;
     const range = RANGES.find((r) => r.id === settings.range);
     let text = range && range.ms
         ? `Deletes ${listOf(labels)} from the ${range.label.toLowerCase()}.`
         : `Deletes all ${listOf(labels)}.`;
     const kept = settings.keepSites.length;
-    if (kept && settings.groups.cookies) {
+    if (kept && settings.groups.cookies && PLATFORM.exceptSites) {
         text += ` Keeps ${kept} site${kept === 1 ? '' : 's'} signed in.`;
     }
     return text;
 };
-
-const chromeMajorVersion = () =>
-    Number(((typeof navigator !== 'undefined' && navigator.userAgent || '').match(/Chrome\/(\d+)/) || [])[1]) || 0;
