@@ -7,7 +7,7 @@ A simple browser extension for clearing browsing data, for Chrome (version 110 o
 -   One **Clean** button that clears browsing history, download history, cookies and site data, cached images and files, autofill form data, and saved passwords (see below).
 -   Asks for a second click before cleaning, and says what will be deleted. A quick double-click doesn't count as confirming.
 -   **This site only**: clears the current website's cookies, site data and cache, then reloads the page if you're still on it. Not available in incognito or private windows.
--   Keeps cleaning if you close the popup. The toolbar icon shows progress (`…`), success (`✓`) or an error (`!`), and the popup shows the last result when you reopen it.
+-   Keeps cleaning if you close the popup. The toolbar icon shows progress (`…`), success (`✓`) or an error (`!`), and if a clean finished while the popup was closed, the popup shows its result the next time you open it. After that, the popup opens blank.
 -   Keyboard shortcut: `Ctrl+Shift+F` (`Control+Shift+F` on Mac) opens the popup. You can change it at `chrome://extensions/shortcuts` in Chrome, or under **Manage Extension Shortcuts** in Firefox's add-ons page.
 
 ### Settings
@@ -95,25 +95,36 @@ This builds both browsers and writes `dist/browser-cleaner-chrome-<version>.zip`
 
 Before publishing to Firefox for the first time, check the add-on ID in `platform/firefox/manifest.json` (`{1609ce9f-4426-50b5-be47-2b9e4d46ede8}`). Firefox uses it to identify the add-on permanently, so it can't change after the first upload.
 
-## Builds of main
+## Builds and releases on GitHub
 
-Whenever a pull request is merged into `main` (or anything else is pushed to it), GitHub tests and builds it automatically (`.github/workflows/ci.yml`). The run appears under the repository's **Actions** tab. To try a build, open the run's **Summary** page and download `browser-cleaner-chrome-<commit>` or `browser-cleaner-firefox-<commit>` under **Artifacts**. Unzip it and load the folder as described in [Installation](#installation). Builds are kept for 14 days.
+Everything runs from one workflow (`.github/workflows/build.yml`) whenever a pull request is merged into `main` (or anything else is pushed to it):
 
-## Releases on GitHub
+1. **Every merge** is tested and built. The run appears under the repository's **Actions** tab. To try a build, open the run's **Summary** page and download `browser-cleaner-chrome-<commit>` or `browser-cleaner-firefox-<commit>` under **Artifacts**, unzip it, and load the folder as described in [Installation](#installation). These builds are kept for 14 days.
+2. **A merge with a new version** is also released. The workflow creates the tag `v<version>` and a release on the **Releases** page with both zips, and with a signed Firefox `.xpi` if signing is set up (below). Anyone can download these; they don't expire.
 
-Pushing a version tag builds both zips and publishes them on the repository's **Releases** page (`.github/workflows/release.yml`):
+To release, set the new version in your pull request:
 
 ```
-git tag v1.0
-git push origin v1.0
+npm run bump -- 1.1
 ```
 
-The tag must match `version` in the manifests, and the tests must pass, or no release is created. To release a new version, update `version` in both `platform/*/manifest.json` files first.
+This updates both manifests and `package.json`, and refuses versions that aren't valid or aren't higher than the current one. Merge the pull request and the release appears a few minutes later. Merges that don't change the version just build. Don't create version tags by hand: if a tag like `v1.1` exists without a release, the workflow stops and asks you to delete it.
 
 What people can do with the downloads:
 
 -   **Chrome:** unzip, then load the folder with **Load unpacked** in Developer mode. Chrome doesn't install extensions from a downloaded file outside the Chrome Web Store.
--   **Firefox:** regular Firefox only installs add-ons signed by Mozilla, so the zip works as a temporary add-on (`about:debugging`) or for uploading to addons.mozilla.org.
+-   **Firefox:** regular Firefox only installs add-ons signed by Mozilla. If signing is set up, the release also has `browser-cleaner-firefox-<version>.xpi`: open it in Firefox to install. Without signing, the zip only works as a temporary add-on (`about:debugging`) or for uploading to addons.mozilla.org.
+
+### Signing the Firefox add-on
+
+Mozilla signs add-ons that aren't listed on its store as "unlisted": it checks the add-on automatically, usually within minutes, and returns a signed `.xpi`. To have releases do this:
+
+1. Sign in at [addons.mozilla.org](https://addons.mozilla.org/developers/) (free) and create API keys at [Manage API Keys](https://addons.mozilla.org/developers/addon/api/key/).
+2. In the GitHub repository, go to **Settings → Secrets and variables → Actions** and add two repository secrets: `AMO_JWT_ISSUER` (the JWT issuer) and `AMO_JWT_SECRET` (the JWT secret).
+
+Each version can only be signed once, which `npm run bump` takes care of. The first signed upload also fixes the add-on ID in `platform/firefox/manifest.json` for good. Unlisted add-ons don't update themselves; people install the new `.xpi` from the next release.
+
+To run Mozilla's checks locally before a release: `npx web-ext@10.9.0 lint --source-dir dist/firefox` (after `npm run build`).
 
 ## Tests
 

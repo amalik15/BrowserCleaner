@@ -6,7 +6,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "package": "node scripts/build.mjs --zip",
-    "test": "node scripts/build.mjs && node tests/stress.test.mjs"
+    "test": "node scripts/build.mjs && node tests/stress.test.mjs",
+    "bump": "node scripts/bump.mjs"
   },
   "license": "MIT"
 }

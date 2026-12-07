@@ -44,6 +44,8 @@ const confirmThen = (button, armedText, action) => async () => {
         armedAt = Date.now();
         idleText.set(button, button.textContent);
         button.textContent = armedText();
+        // Clear the previous result so only the confirmation prompt is showing.
+        statusEl.textContent = '';
         // Screen readers don't reliably announce a focused button's new label.
         announceEl.textContent = button.textContent;
         armTimer = setTimeout(disarm, CONFIRM_MS);
@@ -85,15 +87,21 @@ const render = (status) => {
     } else {
         statusEl.textContent = '';
     }
-    // The result is on screen, so the toolbar badge has done its job.
+    // The result is on screen, so the toolbar badge has done its job, and the
+    // next popup doesn't need to show it again.
     if (state === 'done' || state === 'error') {
         ext.action.setBadgeText({ text: '' });
+        if (status.at) ext.storage.session.set({ seenAt: status.at }).catch(() => {});
     }
 };
 
+// Shows a running clean, or a result not yet seen (one that finished while the
+// popup was closed). A result already seen in an earlier popup isn't repeated.
+// "seen" is a separate key so the popup never rewrites the worker's status.
 const showStoredStatus = async () => {
-    const { status } = await ext.storage.session.get('status');
-    render(status);
+    const { status, seenAt } = await ext.storage.session.get(['status', 'seenAt']);
+    const alreadySeen = status && status.state !== 'cleaning' && status.at && status.at === seenAt;
+    render(alreadySeen ? null : status);
 };
 
 const send = async (message, site) => {
