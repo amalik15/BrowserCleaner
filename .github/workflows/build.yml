@@ -1,0 +1,137 @@
+# Runs on every push to main, which includes merging a pull request:
+#  1. tests and builds both browsers, and attaches the builds to the run
+#     (Summary page > Artifacts, kept 14 days);
+#  2. if the manifest version has no release yet, creates the tag v<version>
+#     and a GitHub Release with the Chrome and Firefox zips. To release, bump
+#     the version in the pull request: npm run bump -- 1.1
+#
+# Firefox only installs add-ons signed by Mozilla. If the repository has the
+# secrets AMO_JWT_ISSUER and AMO_JWT_SECRET (API keys from
+# https://addons.mozilla.org/developers/addon/api/key/), the release also gets
+# a Mozilla-signed .xpi (unlisted). Without them, it has just the zips.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# Runs one at a time, in order, so a version is never released twice.
+concurrency:
+  group: build-main
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Read the version
+        id: version
+        run: |
+          chrome=$(node -p "require('./platform/chrome/manifest.json').version")
+          firefox=$(node -p "require('./platform/firefox/manifest.json').version")
+          if [ "$chrome" != "$firefox" ]; then
+            echo "::error::Chrome manifest is version $chrome but Firefox manifest is $firefox. Use npm run bump to set both."
+            exit 1
+          fi
+          echo "version=$chrome" >> "$GITHUB_OUTPUT"
+          echo "tag=v$chrome" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      # Uploaded as folders: unzip the download and load it directly
+      # (Chrome: Load unpacked; Firefox: about:debugging > Load Temporary Add-on).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-cleaner-chrome-${{ github.sha }}
+          path: dist/chrome/
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-cleaner-firefox-${{ github.sha }}
+          path: dist/firefox/
+          retention-days: 14
+
+      - name: Check whether this version is already released
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released. Bump the version (npm run bump) to publish a new release."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG exists but has no release, so it can't be reused safely. Delete it (git push origin --delete $TAG) and re-run this workflow, or bump the version."
+            exit 1
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the zips
+        if: steps.release.outputs.needed == 'true'
+        run: npm run package
+
+      - name: Check for Mozilla signing keys
+        id: keys
+        if: steps.release.outputs.needed == 'true'
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -n "$AMO_JWT_ISSUER" ] && [ -n "$AMO_JWT_SECRET" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No AMO_JWT_ISSUER / AMO_JWT_SECRET secrets, so the Firefox add-on isn't signed. Regular Firefox can't install the unsigned zip."
+          fi
+
+      # Mozilla's own checks, run before submitting so problems show up here.
+      - name: Check the Firefox add-on with Mozilla's linter
+        if: steps.keys.outputs.present == 'true'
+        run: npx --yes web-ext@10.9.0 lint --source-dir dist/firefox
+
+      # Unlisted: Mozilla checks and signs it but doesn't list it on
+      # addons.mozilla.org. Each version can be signed only once.
+      - name: Sign the Firefox add-on
+        if: steps.keys.outputs.present == 'true'
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npx --yes web-ext@10.9.0 sign --channel unlisted \
+            --source-dir dist/firefox --artifacts-dir dist/signed \
+            --approval-timeout 900000
+          signed=(dist/signed/*.xpi)
+          if [ ! -f "${signed[0]}" ]; then
+            echo "::error::Signing finished but produced no .xpi file."
+            exit 1
+          fi
+          mv "${signed[0]}" "dist/browser-cleaner-firefox-$VERSION.xpi"
+
+      # Creates the tag on this exact commit together with the release.
+      - name: Publish the release
+        if: steps.release.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          files=(dist/*.zip dist/*.xpi)
+          gh release create "$TAG" "${files[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "Browser Cleaner $TAG" \
+            --generate-notes

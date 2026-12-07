@@ -14,6 +14,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FILES = {};
@@ -132,7 +134,7 @@ function makeBrowser({ removeImpl = async () => {}, chromeMajor = 158, platform 
         tab, platformInfoCalls: 0, optionsOpened: 0, workerStarts: 0, workerBroken: false };
 
     const area = (name) => ({
-        get: async (k) => ({ [k]: structuredClone(stores[name][k]) }),
+        get: async (k) => Object.fromEntries((Array.isArray(k) ? k : [k]).map((key) => [key, structuredClone(stores[name][key])])),
         set: async (obj) => {
             const changes = {};
             for (const [k, v] of Object.entries(obj)) {
@@ -688,6 +690,68 @@ section('messages');
     check('status message answers', r && r.running === false);
 }
 
+section('old results are cleared');
+{
+    const b = makeBrowser(); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'clearButton');
+    check('result shown after a clean', /^Cleaned at /.test(p.els.complete.textContent));
+    await p.click('clearButton'); await flush();
+    check('arming again clears the old result', p.els.complete.textContent === '' && p.els.clearButton.textContent === 'Click again to confirm');
+    p.timers.fire((t) => t.ms === 4000); await flush();
+    check('result stays cleared after the prompt expires', p.els.complete.textContent === '');
+    p.close();
+    p = await b.openPopup();
+    check('reopening after seeing the result: popup is blank', p.els.complete.textContent === '' && !p.els.clearButton.disabled);
+}
+{
+    const b = makeBrowser(); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'siteButton');
+    p.close();
+    p = await b.openPopup();
+    check('site-clean result not repeated either', p.els.complete.textContent === '');
+}
+{
+    const d = deferred();
+    const b = makeBrowser({ removeImpl: () => d.p }); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'clearButton'); p.close();
+    p = await b.openPopup();
+    check('running clean is shown every time', p.els.complete.textContent === 'Cleaning...');
+    p.close();
+    d.resolve(); await flush();
+    p = await b.openPopup();
+    check('result that finished while closed is shown once', /^Cleaned at /.test(p.els.complete.textContent));
+    p.close();
+    p = await b.openPopup();
+    check('...and not on the next open', p.els.complete.textContent === '');
+    p.close();
+    await b.send({ type: 'clean' }); await flush();
+    p = await b.openPopup();
+    check('a newer clean is shown again', /^Cleaned at /.test(p.els.complete.textContent));
+}
+{
+    const b = makeBrowser({ removeImpl: async () => { throw new Error('boom'); } }); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'clearButton');
+    check('error shown', p.els.complete.textContent === 'Error: boom');
+    p.close();
+    p = await b.openPopup();
+    check('seen error not repeated', p.els.complete.textContent === '');
+}
+{
+    const b = makeBrowser({ removeImpl: () => new Promise(() => {}) }); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'clearButton'); p.close(); b.killWorker();
+    p = await b.openPopup();
+    check('interrupted clean reported', /^Error: The last clean was interrupted/.test(p.els.complete.textContent));
+    p.close();
+    p = await b.openPopup();
+    check('interrupted message shown only once', p.els.complete.textContent === '');
+}
+{
+    const b = makeBrowser({ platform: 'firefox' }); b.startWorker(); let p = await b.openPopup();
+    await confirmClick(p, 'clearButton'); p.close();
+    p = await b.openPopup();
+    check('firefox: seen result not repeated', p.els.complete.textContent === '');
+}
+
 section('popup details');
 for (const [v, shown] of [[158, true], [144, true], [143, false], [110, false]]) {
     const b = makeBrowser({ chromeMajor: v }); b.startWorker(); const p = await b.openPopup();
@@ -901,6 +965,34 @@ section('manifests');
     const shared = ['manifest_version', 'name', 'description', 'version', 'permissions', 'icons', 'action', 'options_ui', 'commands'];
     const diff = shared.filter((k) => JSON.stringify(c[k]) !== JSON.stringify(f[k]));
     check('chrome and firefox manifests agree on shared keys (version, name, permissions...)', diff.length === 0, diff.join(', '));
+}
+
+section('version bump');
+{
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const m = FILES.chrome.manifest.version.split('.');
+    const want = `${[...m, '0', '0'].slice(0, 3).join('.')}${m.length === 4 ? `+${m[3]}` : ''}`;
+    check('package.json version matches the manifests', pkg.version === want, `${pkg.version} vs ${want}`);
+
+    // Run the bump script on a scratch copy of the project.
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bump-'));
+    for (const f of ['platform', 'scripts', 'package.json']) fs.cpSync(path.join(root, f), path.join(scratch, f), { recursive: true });
+    const bump = (v) => spawnSync(process.execPath, [path.join(scratch, 'scripts', 'bump.mjs'), ...(v ? [v] : [])], { encoding: 'utf8' });
+    const versions = () => [...['chrome', 'firefox'].map((b) => JSON.parse(fs.readFileSync(path.join(scratch, 'platform', b, 'manifest.json'), 'utf8')).version),
+        JSON.parse(fs.readFileSync(path.join(scratch, 'package.json'), 'utf8')).version];
+    const before = versions();
+    for (const bad of ['', 'abc', '1.01', '1.2.3.4.5', '70000', '0.1', before[0]]) {
+        const r = bump(bad);
+        check(`bump rejects ${JSON.stringify(bad)}`, r.status !== 0 && JSON.stringify(versions()) === JSON.stringify(before), r.stdout + r.stderr);
+    }
+    const target = `${Number(before[0].split('.')[0]) + 1}.1`;
+    const r = bump(target);
+    check(`bump to ${target} updates both manifests and package.json`, r.status === 0
+        && JSON.stringify(versions()) === JSON.stringify([target, target, `${target}.0`]), JSON.stringify(versions()));
+    const original = fs.readFileSync(path.join(root, 'platform', 'firefox', 'manifest.json'), 'utf8');
+    const bumped = fs.readFileSync(path.join(scratch, 'platform', 'firefox', 'manifest.json'), 'utf8');
+    check('bump changes only the version line', original.split('\n').filter((l, i) => l !== bumped.split('\n')[i]).length === 1);
+    fs.rmSync(scratch, { recursive: true, force: true });
 }
 
 check('no storage listener ever threw', listenerErrors.length === 0, listenerErrors.map(String).join('; '));
