@@ -95,6 +95,26 @@ This builds both browsers and writes `dist/browser-cleaner-chrome-<version>.zip`
 
 Before publishing to Firefox for the first time, check the add-on ID in `platform/firefox/manifest.json` (`{1609ce9f-4426-50b5-be47-2b9e4d46ede8}`). Firefox uses it to identify the add-on permanently, so it can't change after the first upload.
 
+## Builds of main
+
+Whenever a pull request is merged into `main` (or anything else is pushed to it), GitHub tests and builds it automatically (`.github/workflows/ci.yml`). The run appears under the repository's **Actions** tab. To try a build, open the run's **Summary** page and download `browser-cleaner-chrome-<commit>` or `browser-cleaner-firefox-<commit>` under **Artifacts**. Unzip it and load the folder as described in [Installation](#installation). Builds are kept for 14 days.
+
+## Releases on GitHub
+
+Pushing a version tag builds both zips and publishes them on the repository's **Releases** page (`.github/workflows/release.yml`):
+
+```
+git tag v1.0
+git push origin v1.0
+```
+
+The tag must match `version` in the manifests, and the tests must pass, or no release is created. To release a new version, update `version` in both `platform/*/manifest.json` files first.
+
+What people can do with the downloads:
+
+-   **Chrome:** unzip, then load the folder with **Load unpacked** in Developer mode. Chrome doesn't install extensions from a downloaded file outside the Chrome Web Store.
+-   **Firefox:** regular Firefox only installs add-ons signed by Mozilla, so the zip works as a temporary add-on (`about:debugging`) or for uploading to addons.mozilla.org.
+
 ## Tests
 
 ```
