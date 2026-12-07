@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Browser Cleaner",
   "description": "Clear your browsing data from the toolbar.",
-  "version": "1.0",
+  "version": "1.2",
   "minimum_chrome_version": "110",
   "permissions": [
     "browsingData",

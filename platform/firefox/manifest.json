@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Browser Cleaner",
   "description": "Clear your browsing data from the toolbar.",
-  "version": "1.0",
+  "version": "1.2",
   "browser_specific_settings": {
     "gecko": {
       "id": "{1609ce9f-4426-50b5-be47-2b9e4d46ede8}",

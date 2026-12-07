@@ -1,14 +1,15 @@
 # Runs on every push to main, which includes merging a pull request:
-#  1. tests and builds both browsers, and attaches the builds to the run
-#     (Summary page > Artifacts, kept 14 days);
-#  2. if the manifest version has no release yet, creates the tag v<version>
-#     and a GitHub Release with the Chrome and Firefox zips. To release, bump
-#     the version in the pull request: npm run bump -- 1.1
+#  1. tests and builds both browsers, and replaces the "Latest build"
+#     pre-release on the Releases page with this build (tag latest-build);
+#  2. if the manifest version has no release yet, also creates the tag
+#     v<version> and a versioned release with the Chrome and Firefox zips.
+#     To release a version, bump it in the pull request: npm run bump -- 1.1
 #
 # Firefox only installs add-ons signed by Mozilla. If the repository has the
 # secrets AMO_JWT_ISSUER and AMO_JWT_SECRET (API keys from
-# https://addons.mozilla.org/developers/addon/api/key/), the release also gets
-# a Mozilla-signed .xpi (unlisted). Without them, it has just the zips.
+# https://addons.mozilla.org/developers/addon/api/key/), versioned releases
+# also get a Mozilla-signed .xpi (unlisted). Mozilla signs each version only
+# once, so the Latest build has unsigned zips only.
 name: Build and release
 
 on:
@@ -48,22 +49,28 @@ jobs:
       - name: Test
         run: npm test
 
-      - name: Build
-        run: npm run build
+      - name: Build the zips
+        run: npm run package
 
-      # Uploaded as folders: unzip the download and load it directly
-      # (Chrome: Load unpacked; Firefox: about:debugging > Load Temporary Add-on).
-      - uses: actions/upload-artifact@v7
-        with:
-          name: browser-cleaner-chrome-${{ github.sha }}
-          path: dist/chrome/
-          retention-days: 14
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: browser-cleaner-firefox-${{ github.sha }}
-          path: dist/firefox/
-          retention-days: 14
+      # One pre-release, replaced on every merge. Its download links never
+      # change: .../releases/download/latest-build/browser-cleaner-chrome-latest-build.zip
+      - name: Update the Latest build pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist/latest
+          for browser in chrome firefox; do
+            cp "dist/browser-cleaner-$browser-$VERSION.zip" "dist/latest/browser-cleaner-$browser-latest-build.zip"
+          done
+          gh release delete latest-build --cleanup-tag --yes 2>/dev/null || true
+          git push --delete origin latest-build 2>/dev/null || true
+          short=$(git rev-parse --short "$GITHUB_SHA")
+          gh release create latest-build dist/latest/*.zip \
+            --target "$GITHUB_SHA" \
+            --prerelease --latest=false \
+            --title "Latest build" \
+            --notes "Automatic build of \`main\` at $short (version $VERSION), replaced on every merge. For testing: the Firefox zip isn't signed, so it only loads as a temporary add-on (about:debugging). For installing, use a versioned release."
 
       - name: Check whether this version is already released
         id: release
@@ -80,10 +87,6 @@ jobs:
           else
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Build the zips
-        if: steps.release.outputs.needed == 'true'
-        run: npm run package
 
       - name: Check for Mozilla signing keys
         id: keys
@@ -128,9 +131,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           shopt -s nullglob
-          files=(dist/*.zip dist/*.xpi)
+          files=(dist/*-"$VERSION".zip dist/*-"$VERSION".xpi)
           gh release create "$TAG" "${files[@]}" \
             --target "$GITHUB_SHA" \
             --title "Browser Cleaner $TAG" \

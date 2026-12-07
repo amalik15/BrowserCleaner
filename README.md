@@ -99,8 +99,12 @@ Before publishing to Firefox for the first time, check the add-on ID in `platfor
 
 Everything runs from one workflow (`.github/workflows/build.yml`) whenever a pull request is merged into `main` (or anything else is pushed to it):
 
-1. **Every merge** is tested and built. The run appears under the repository's **Actions** tab. To try a build, open the run's **Summary** page and download `browser-cleaner-chrome-<commit>` or `browser-cleaner-firefox-<commit>` under **Artifacts**, unzip it, and load the folder as described in [Installation](#installation). These builds are kept for 14 days.
-2. **A merge with a new version** is also released. The workflow creates the tag `v<version>` and a release on the **Releases** page with both zips, and with a signed Firefox `.xpi` if signing is set up (below). Anyone can download these; they don't expire.
+1. **Every merge** is tested and built, and replaces the **Latest build** pre-release on the **Releases** page. Its download links always point at the newest build of `main`:
+    -   `https://github.com/<owner>/<repo>/releases/download/latest-build/browser-cleaner-chrome-latest-build.zip`
+    -   `https://github.com/<owner>/<repo>/releases/download/latest-build/browser-cleaner-firefox-latest-build.zip`
+
+    It's for testing. Mozilla signs each version only once, so its Firefox zip is unsigned and only loads as a temporary add-on.
+2. **A merge with a new version** also gets its own release. The workflow creates the tag `v<version>` and a release with both zips, and with a signed Firefox `.xpi` if signing is set up (below). Versioned releases are kept; the newest one is marked **Latest**.
 
 To release, set the new version in your pull request:
 
@@ -108,7 +112,7 @@ To release, set the new version in your pull request:
 npm run bump -- 1.1
 ```
 
-This updates both manifests and `package.json`, and refuses versions that aren't valid or aren't higher than the current one. Merge the pull request and the release appears a few minutes later. Merges that don't change the version just build. Don't create version tags by hand: if a tag like `v1.1` exists without a release, the workflow stops and asks you to delete it.
+This updates both manifests and `package.json`, and refuses versions that aren't valid or aren't higher than the current one. Merge the pull request and the release appears a few minutes later. Merges that don't change the version only update the Latest build. Don't create version tags by hand, or a tag named `latest-build`: if a tag like `v1.1` exists without a release, the workflow stops and asks you to delete it.
 
 What people can do with the downloads:
 
